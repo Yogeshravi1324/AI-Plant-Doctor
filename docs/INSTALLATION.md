@@ -1,9 +1,9 @@
 # Windows installation
 
-Private clones require an authorized GitHub account. In PowerShell, use the HTTPS clone URL shown by GitHub where indicated. For a downloaded source archive, open its extracted directory instead.
+Clone over HTTPS with PowerShell. For a downloaded source archive, open its extracted directory instead.
 
 ```powershell
-$repoUrl = 'https://github.com/OWNER/AI-Plant-Doctor.git'
+$repoUrl = 'https://github.com/Yogeshravi1324/AI-Plant-Doctor.git'
 git clone $repoUrl
 Set-Location AI-Plant-Doctor
 ```

@@ -1,6 +1,6 @@
 # Licensing and credits
 
-Repository-wide licensing awaits maintainer approval and confirmation of checkpoint redistribution rights. The maintainer authorized the botanical artwork and screenshots for inclusion in the new private repository. This snapshot grants no blanket redistribution permission.
+Repository-wide licensing awaits maintainer approval and confirmation of checkpoint redistribution rights. The maintainer authorized the botanical artwork and screenshots for inclusion in this repository. This snapshot grants no blanket redistribution permission.
 
 The repository excludes raw PlantVillage imagery, user photos, and the production checkpoint. Review the terms for your exact dataset copy and any pretrained weights before redistribution. Dependency licenses apply independently. External API terms govern their use.
 
