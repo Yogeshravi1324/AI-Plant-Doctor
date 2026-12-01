@@ -1,0 +1,7 @@
+# Copy to %USERPROFILE%/.cloudflared/plant-doctor.yml and replace placeholders.
+tunnel: REPLACE_WITH_TUNNEL_UUID
+credentials-file: REPLACE_WITH_ABSOLUTE_CREDENTIAL_JSON_PATH
+ingress:
+  - hostname: plant.example.org
+    service: http://127.0.0.1:8000
+  - service: http_status:404

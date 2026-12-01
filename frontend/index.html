@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Plant Doctor – Plant Health &amp; Care Assistant</title>
+  <meta name="description" content="Capture or upload a plant photo for hybrid AI health assessment, local weather suitability, care recommendations, and contextual AI chat.">
+  <link rel="stylesheet" href="style.css?v=folio-1">
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a href="#top" class="brand" aria-label="AI Plant Doctor home">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="currentColor"/>
+          <path d="M9 23c0-8 5-13 14-14 0 9-5 14-14 14Z" fill="#f6f4ee"/>
+          <path d="M9 23c4-4 7-7 10-10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/>
+        </svg>
+        <span>AI Plant Doctor</span>
+      </a>
+      <nav id="navLinks" class="nav-links" aria-label="Main navigation">
+        <a href="#top">Home</a><a href="#analyze">Analyze plant</a>
+        <a href="#environment">Weather</a><a href="#chatSection">AI assistant</a><a href="#how">About</a>
+      </nav>
+      <div class="status" role="status" aria-live="polite">
+        <span id="statusDot" class="status-dot" data-state="checking"></span>
+        <span id="statusText">Checking system…</span>
+      </div>
+      <button id="themeToggle" type="button" class="theme" aria-label="Switch color theme">◐</button>
+      <button id="navToggle" class="nav-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="navLinks">
+        <span></span><span></span><span></span>
+      </button>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="hero-kicker">Intelligent Plant Disease Detection &amp; Health Assessment</p>
+          <h1>Read the signs<br><em>in every leaf.</em></h1>
+          <p class="lead">Photograph a leaf to identify your plant, check for signs of disease and find care steps suited to its growing conditions.</p>
+          <div class="hero-actions"><a href="#analyze" class="btn btn-primary">Analyze a Plant <span aria-hidden="true">↗</span></a>
+</div>
+        </div>
+        <div class="hero-visual"><img src="botanical.webp" width="667" height="1000" fetchpriority="high" alt="Monstera leaves in soft window light"></div>
+      </div>
+    </section>
+
+    <nav class="care-links container" aria-label="Plant care tools"><a href="#analyze"><span>Plant analysis</span><small>Camera &amp; gallery</small></a><a href="#environment"><span>Local weather</span><small>Growing conditions</small></a><a href="#chatSection"><span>Care assistant</span><small>Questions &amp; follow-ups</small></a></nav>
+    <section id="analyze" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>The leaf examination</h2>
+          <p>Start with a clear photo in daylight. Add your location for care tips based on local weather.</p>
+        </div>
+
+        <div class="workspace">
+          <div class="camera-card">
+            <div id="cameraFrame" class="camera-frame" data-mode="idle">
+              <video id="cameraVideo" class="camera-media" autoplay playsinline muted hidden></video>
+              <img id="capturedImage" class="camera-media" alt="Selected plant photograph" hidden>
+              <div id="cameraPlaceholder" class="camera-placeholder">
+                <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 38C8 20 18 10 40 8c0 22-10 32-32 30Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><path d="M8 40c8-9 15-17 22-24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+                <p>Add your plant photo</p>
+                <span>Start your camera or upload a JPG, PNG, BMP, or WEBP photo (max 10 MB).</span>
+              </div>
+              <div class="corners" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+              <p id="guideText" class="guide" hidden>Center one leaf in natural daylight</p>
+              <div id="loadingOverlay" class="loading" role="status" aria-live="polite" hidden>
+                <span class="spinner"></span>
+                <p id="loadingStepText">Analyzing plant…</p>
+              </div>
+            </div>
+
+            <div id="cameraMessage" class="message" role="alert" hidden></div>
+
+            <div class="controls">
+              <button id="startCameraBtn" class="btn btn-primary" type="button">Start camera</button>
+              <button id="uploadPicker" type="button" class="btn btn-ghost">Upload photo</button>
+              <input id="fileUploadInput" type="file" accept=".jpg,.jpeg,.png,.bmp,.webp,image/jpeg,image/png,image/webp,image/bmp" hidden>
+              <button id="captureBtn" class="btn btn-primary" type="button" hidden>Capture photo</button>
+              <button id="analyzeBtn" class="btn btn-primary" type="button" hidden>Analyze plant</button>
+              <button id="retakeBtn" class="btn btn-ghost" type="button" hidden>Retake / clear</button>
+              <button id="stopCameraBtn" class="btn btn-ghost" type="button" hidden>Stop camera</button>
+            </div>
+          </div>
+
+          <aside class="side-panel">
+            <div class="tips-card">
+              <h3>Growing environment &amp; weather</h3>
+              <div class="field-group">
+                <label for="environmentSelect" class="field-label">Where is this plant growing?</label>
+                <select id="environmentSelect" class="select-input">
+                  <option value="unknown">Not sure / Mixed</option>
+                  <option value="outdoor">Outdoor (garden / balcony)</option>
+                  <option value="indoor">Indoor (room / windowsill)</option>
+                </select>
+              </div>
+              <div class="field-group"><label class="field-label" for="rootZone">How does the soil feel?</label>
+                <select id="rootZone" class="select-input"><option value="unknown">Not checked</option><option value="wet">Wet at root depth</option><option value="dry">Dry at root depth</option></select>
+              </div>
+              <div class="gps-box">
+                <p class="gps-note">GPS is optional and requested only when you click below. Coordinates are used transiently for Open-Meteo weather and never stored permanently.</p>
+                <button id="gpsBtn" class="btn btn-ghost btn-sm" type="button">Use my GPS for weather</button>
+                <p id="gpsStatus" class="gps-status" aria-live="polite">Weather: not requested</p>
+              </div>
+            </div>
+
+            <div class="tips-card" aria-label="Photo tips">
+              <h3>For a reliable reading</h3>
+              <ul>
+                <li>Use natural daylight and avoid harsh shadows.</li>
+                <li>Keep the leaf sharp and fill most of the frame.</li>
+                <li>Include affected spots, curling, or yellowing.</li>
+
+              </ul>
+            </div>
+          </aside>
+        </div>
+
+        <section id="reportSection" class="results-wrap" aria-live="polite" hidden>
+          <div id="rejectionBanner" class="message" role="alert" hidden></div>
+
+          <h2>Plant health report</h2>
+          <div class="results-grid">
+            <article class="card result-main">
+              <img id="reportPhoto" alt="Photograph assessed in this report">
+              <div class="result-top">
+                <span id="healthBadge" class="badge"></span>
+                <span id="certaintyBadge" class="badge badge-muted"></span>
+              </div>
+              <dl class="result-names">
+                <div><dt>Common name</dt><dd id="plantCommonName"></dd></div>
+                <div><dt>Scientific name</dt><dd id="plantScientificName" class="sci-name"></dd></div>
+              </dl>
+              <p id="hybridSummary" class="summary"></p>
+              <p id="hybridExplanation" class="sub-note"></p>
+            </article>
+
+            <article class="card result-side" id="modelCard">
+              <h3>Leaf disease screening</h3>
+              <div id="modelApplicableBox" hidden>
+                <div class="confidence">
+                  <div class="confidence-head">
+                    <span id="modelPredClass"></span>
+                    <strong id="confidenceValue"></strong>
+                  </div>
+                  <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Model confidence" id="confidenceTrack">
+                    <div id="confidenceBar" class="bar-fill"></div>
+                  </div>
+                </div>
+                <ol id="topPredictions" class="top-list"></ol>
+              </div>
+              <div id="modelAbstainedBox" class="abstain-box" hidden>
+                <strong id="modelAbstainedTitle">Classifier abstained</strong>
+                <p id="modelAbstainedReason"></p>
+              </div>
+              <p id="modelNote" class="disclaimer"></p>
+            </article>
+          </div>
+
+          <article class="card environmental-report"><h3>Growing conditions &amp; priority actions</h3><div id="conditions"></div></article>
+
+          <div class="report-grid" id="detailedReportGrid"></div>
+        </section>
+      </div>
+    </section>
+
+    <section class="section" id="environment"><div class="container"><div class="section-head"><h2>Your growing forecast</h2><p>Local weather estimates and the next 24 hours from Open-Meteo.</p></div>          <article class="card weather-card" id="weatherCard">
+            <div class="weather-head">
+              <div>
+                <h3>Outdoor conditions</h3>
+                <p id="weatherMeta" class="sub-note">Share your location to view local estimates.</p>
+              </div>
+              <span id="weatherStatusBadge" class="badge badge-muted"></span>
+            </div>
+            <div id="weatherMetrics" class="weather-metrics"></div>
+            <div id="forecastPlot"></div><button id="weatherLocate" class="btn btn-ghost" type="button">Get local weather</button>
+            <div id="weatherSuitability" class="suitability-box"></div>
+          </article></div></section>
+    <section id="chatSection" class="section section-tint">
+      <div class="container">
+        <div class="section-head">
+          <h2>Ask the plant assistant</h2>
+          <p>Ask follow-up questions about your plant’s health report, watering, soil, weather impact, or general care.</p>
+        </div>
+
+        <div class="card chat-card">
+          <div id="chatMessages" class="chat-messages" aria-live="polite">
+            <div class="chat-msg chat-msg-model">
+              <strong>AI Plant Doctor</strong>
+              <p>Ask about a symptom, a growing condition or your latest report.</p>
+            </div>
+          </div>
+
+          <div class="chat-chips" id="chatChips">
+            <button type="button" class="chip" data-prompt="Explain this plant health report in simple steps.">Explain my report</button>
+            <button type="button" class="chip" data-prompt="How does the current weather affect watering for this plant?">Weather &amp; watering</button>
+            <button type="button" class="chip" data-prompt="What follow-up photos or details would help narrow this down?">What else to check?</button>
+          </div>
+
+          <div id="chatError" class="message" role="alert" hidden></div>
+
+          <form id="chatForm" class="chat-form">
+            <label for="chatInput" class="sr-only">Ask a plant-care question</label>
+            <textarea id="chatInput" class="chat-input" rows="2" maxlength="2000" placeholder="Ask about symptoms, watering, sunlight, soil, or weather…" required></textarea>
+            <button id="chatSendBtn" class="btn btn-primary" type="submit">Send</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section id="how" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>How your assessment works</h2>
+          <p>Designed to be honest about uncertainty and never force unsupported disease labels.</p>
+        </div>
+        <ol class="steps">
+          <li><span class="step-n">1</span><h3>Identify</h3><p>Gemini Vision checks usable plant evidence, observes symptoms and offers an identification. When configured, Pl@ntNet independently identifies likely species (crops or garden/houseplants), and returns alternatives.</p></li>
+          <li><span class="step-n">2</span><h3>Screen the foliage</h3><p>Supported crops are cross-checked with MobileNetV3; unsupported plants like neem rely on general AI vision without false crop labels.</p></li>
+          <li><span class="step-n">3</span><h3>Assess growing conditions</h3><p>Optional Open-Meteo weather and species care profiles combine into a detailed report and contextual chat.</p></li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <strong>AI Plant Doctor</strong>
+      <p>AI-assisted plant health screening. Weather attribution: Open-Meteo.com. Not a substitute for laboratory or agronomist diagnosis.</p>
+    </div>
+  </footer>
+
+  <canvas id="captureCanvas" hidden></canvas>
+  <script src="script.js?v=folio-1"></script>
+</body>
+</html>

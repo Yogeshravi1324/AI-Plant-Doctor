@@ -1,0 +1,43 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environment
+.venv/
+
+# Secrets
+.env
+.env.*
+
+# Datasets
+data/raw/
+data/interim/
+data/processed/
+
+# Trained models
+models/**/*.pth
+models/**/*.pt
+models/**/*.onnx
+
+# User uploads
+uploads/*
+!uploads/.gitkeep
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+.plant-doctor-runtime/
+.cloudflared/
+
+!.env.example
+*.pt
+*.pth
+*.onnx
+desktop.ini
+reports/smoke-local/
+reports/experiment-local/

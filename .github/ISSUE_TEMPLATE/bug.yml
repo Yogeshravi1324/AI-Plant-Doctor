@@ -1,0 +1,12 @@
+name: Bug report
+description: Report an application problem
+body:
+  - type: textarea
+    attributes:
+      label: Behavior and reproduction
+      description: Include expected behavior, actual behavior, and steps. Remove private data.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Operating system and browser
