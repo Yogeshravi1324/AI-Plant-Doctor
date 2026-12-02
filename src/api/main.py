@@ -67,14 +67,14 @@ gemini_chat: GeminiChatService | None = None
 try:
     gemini_vision = GeminiVisionService()
     logger.info("Gemini vision service initialized.")
-except Exception:
-    logger.exception("Gemini vision initialization failed.")
+except Exception as error:
+    logger.warning("Gemini vision initialization failed (%s).", type(error).__name__)
 
 try:
     gemini_chat = GeminiChatService()
     logger.info("Gemini chat service initialized.")
-except Exception:
-    logger.exception("Gemini chat initialization failed.")
+except Exception as error:
+    logger.warning("Gemini chat initialization failed (%s).", type(error).__name__)
 
 predict_limiter = SlidingWindowRateLimiter(max_requests=20, window_seconds=60)
 chat_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60)
@@ -155,8 +155,8 @@ async def predict_disease(
         try:
             vision_result = await run_in_threadpool(gemini_vision.analyze, image)
             gemini_status = "available"
-        except Exception:
-            logger.exception("Gemini vision analysis failed; falling back to MobileNet.")
+        except Exception as error:
+            logger.warning("Gemini vision analysis failed (%s).", type(error).__name__)
 
     plantnet = PlantNetEvidence()
     if validated.quality.quality_status != "poor" and (
@@ -276,7 +276,7 @@ async def plant_care_chat(request: Request, payload: ChatRequest):
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except Exception as error:
-        logger.exception("Gemini chat request failed.")
+        logger.warning("Gemini chat request failed (%s).", type(error).__name__)
         raise HTTPException(
             status_code=502,
             detail="The plant-care assistant could not respond. Please try again.",

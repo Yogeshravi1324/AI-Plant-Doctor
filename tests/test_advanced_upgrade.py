@@ -128,12 +128,53 @@ def test_concurrency_caps_and_keeps_context_isolated():
 
         first, second = asyncio.create_task(request("neem")), asyncio.create_task(request("tomato"))
         await entered.wait()
-        assert (await request("third"))[0]["status"] == 503
+        third = asyncio.create_task(request("third"))
+        await asyncio.sleep(0)
+        assert calls == ["neem", "tomato"]
+        assert (await request("fourth"))[0]["status"] == 503
         release.set()
         assert (await first)[1]["body"] == b"neem"
         assert (await second)[1]["body"] == b"tomato"
+        assert (await third)[1]["body"] == b"third"
 
     asyncio.run(run())
+
+
+def test_daily_quota_isolates_visitors_and_caps_total(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("PLANT_DOCTOR_ACCESS_MODE", "anonymous")
+    monkeypatch.setenv("PLANT_DOCTOR_DAILY_USER_LIMIT", "2")
+    monkeypatch.setenv("PLANT_DOCTOR_DAILY_GLOBAL_LIMIT", "3")
+    app = FastAPI()
+    app.add_middleware(RequestGuard)
+
+    @app.post("/chat")
+    def chat():
+        return {"ok": True}
+
+    first, second, third = (TestClient(app) for _ in range(3))
+    with first, second, third:
+        assert [first.post("/chat", json={}).status_code for _ in range(3)] == [200, 200, 429]
+        assert second.post("/chat", json={}).status_code == 200
+        assert third.post("/chat", json={}).status_code == 429
+
+
+def test_short_window_cap_is_shared_across_origin_clients():
+    from fastapi import Request
+    from src.api.rate_limit import SlidingWindowRateLimiter
+
+    app = FastAPI()
+    limiter = SlidingWindowRateLimiter(max_requests=20)
+
+    @app.post("/predict")
+    def predict(request: Request):
+        limiter.check(request)
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        results = [client.post("/predict", headers={"Cookie": f"plant_visitor={i:032x}"}).status_code
+                   for i in range(21)]
+    assert results == [200] * 20 + [429]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows launcher")
@@ -168,7 +209,7 @@ def test_supervisor_restarts_named_tunnel_after_process_failure(monkeypatch, tmp
     monkeypatch.setattr(launcher, "STOP", tmp_path / "stop")
     monkeypatch.setattr(launcher, "STATE", tmp_path / "status.json")
     monkeypatch.setattr(launcher, "child_job", lambda: nullcontext(lambda process: None))
-    monkeypatch.setattr(launcher, "busy_port", lambda: False)
+    monkeypatch.setattr(launcher, "busy_port", lambda _port: False)
     monkeypatch.setattr(launcher, "configuration", lambda mode: (
         "named", "https://plant.example.org", Path("mock.yml"), Path("cloudflared.exe"), ("plantdoctor", "test"),
     ))
@@ -179,12 +220,13 @@ def test_supervisor_restarts_named_tunnel_after_process_failure(monkeypatch, tmp
 
     def advance(seconds):
         now[0] += seconds
-        if now[0] >= 8:
+        if now[0] >= 14:
             launcher.STOP.touch()
 
     monkeypatch.setattr(launcher.time, "sleep", advance)
     origin = MagicMock(pid=100, **{"poll.return_value": None})
-    first = MagicMock(pid=101, **{"poll.side_effect": [None, None, 1]})
+    first = MagicMock(pid=101)
+    first.poll.side_effect = lambda: 1 if now[0] >= 6 else None
     second = MagicMock(pid=102, **{"poll.return_value": None})
     spawn = MagicMock(side_effect=[origin, first, second])
     monkeypatch.setattr(launcher, "launch", spawn)

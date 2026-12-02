@@ -25,6 +25,9 @@ PROJECT_ID = hashlib.sha256(str(ROOT).casefold().encode()).hexdigest()[:12]
 RUN = Path(os.environ["LOCALAPPDATA"]) / "AI-Plant-Doctor" / PROJECT_ID
 STATE, STOP = RUN / "status.json", RUN / "stop"
 ORIGIN = "http://127.0.0.1:8000"
+FUNNEL_ORIGIN = "http://127.0.0.1:18743"
+FUNNEL_OWNER = RUN / "funnel-owner.txt"
+FUNNEL_URL = RUN / "funnel-url.txt"
 load_dotenv(ROOT / ".env")
 
 
@@ -33,40 +36,132 @@ def tailscale_cli():
     return shutil.which("tailscale.exe") or (str(candidate) if candidate.is_file() else None)
 
 
-def tailscale_status():
-    exe = tailscale_cli()
+def run_tailscale(exe, *args):
+    # The Tailscale subprocess needs neither provider credentials nor app settings.
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("GEMINI_", "GOOGLE_API_KEY", "PLANTNET_", "PLANT_DOCTOR_"))}
+    return subprocess.run(
+        [exe, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=5, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW, env=env,
+    ).stdout
+
+
+def tailscale_status(exe):
     if not exe:
         return {"state": "CLI unavailable"}
     try:
-        data = json.loads(subprocess.check_output(
-            [exe, "status", "--json"], timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
-        ))
+        data = json.loads(run_tailscale(exe, "status", "--json"))
     except (OSError, ValueError, subprocess.SubprocessError):
-        return {"state": "CLI unavailable or service unreachable"}
+        return {"state": "CLI or service unreachable"}
     name = (data.get("Self") or {}).get("DNSName", "").rstrip(".").lower()
     return {
-        "state": data.get("BackendState"),
+        "state": data.get("BackendState") or "unknown",
         "magic_dns": (data.get("CurrentTailnet") or {}).get("MagicDNSEnabled"),
-        "https_enabled": name in (data.get("CertDomains") or []),
         "url": f"https://{name}" if re.fullmatch(r"(?:[a-z0-9-]+\.)+ts\.net", name) else "",
     }
 
 
-def funnel_port_available(exe):
-    # Port 443 is shared by private Serve and public Funnel. Foreground mode
-    # automatically removes its session when our Windows job closes.
-    data = json.loads(subprocess.check_output(
-        [exe, "serve", "status", "--json"], timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
-    ))
+def read_url(path):
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return ""
+    if not re.fullmatch(r"https://(?:[a-z0-9-]+\.)+ts\.net", value):
+        raise ValueError(f"Invalid saved Tailscale URL in {path.name}.")
+    return value
 
-    def uses_port(config):
-        return (
-            "443" in config.get("TCP", {})
-            or any(host.endswith(":443") for host in config.get("Web", {}))
-            or any(uses_port(session) for session in config.get("Foreground", {}).values())
-        )
 
-    return not uses_port(data)
+def save_url(path, url):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(url, encoding="ascii")
+    temp.replace(path)
+
+
+def serve_config(exe):
+    return json.loads(run_tailscale(exe, "serve", "status", "--json"))
+
+
+def port_in_use(config):
+    return (
+        "443" in (config.get("TCP") or {})
+        or any(host.endswith(":443") for host in (config.get("Web") or {}))
+        or any(host.endswith(":443") and allowed for host, allowed in (config.get("AllowFunnel") or {}).items())
+        or any(port_in_use(session) for session in (config.get("Foreground") or {}).values())
+    )
+
+
+def funnel_target(config, url):
+    host = url.removeprefix("https://") + ":443"
+    handlers = ((config.get("Web") or {}).get(host) or {}).get("Handlers") or {}
+    return (handlers.get("/") or {}).get("Proxy", "").rstrip("/")
+
+
+def funnel_status(config, url):
+    host = url.removeprefix("https://") + ":443"
+    if funnel_target(config, url) == FUNNEL_ORIGIN and (config.get("AllowFunnel") or {}).get(host):
+        return "configured"
+    return "port 443 in use" if port_in_use(config) else "missing"
+
+
+def funnel_failure(error):
+    if isinstance(error, subprocess.CalledProcessError):
+        output = ((error.stdout or "") + (error.stderr or "")).lower()
+        if "login.tailscale.com/" in output:
+            return "Tailscale requires Funnel or HTTPS approval. See the Windows deployment guide."
+        if "access is denied" in output or "access denied" in output or "permission" in output:
+            return "Tailscale denied permission to manage Funnel."
+    return "Tailscale could not apply or read the Funnel configuration."
+
+
+def ensure_funnel(exe, url):
+    config = serve_config(exe)
+    state = funnel_status(config, url)
+    owner = read_url(FUNNEL_OWNER)
+    if owner and owner != url:
+        raise ValueError("The recorded Funnel belongs to a different hostname.")
+    if state == "configured" and owner == url:
+        return
+    if state != "missing":
+        raise ValueError("Tailscale port 443 is already configured. Existing services were left alone.")
+    # Record intent before changing Tailscale so Stop can recover from an interrupted CLI call.
+    if not owner:
+        save_url(FUNNEL_OWNER, url)
+    run_tailscale(exe, "funnel", "--bg", "--https=443", FUNNEL_ORIGIN)
+    if funnel_status(serve_config(exe), url) != "configured":
+        raise ValueError("Tailscale did not confirm the public route. Check Funnel permissions.")
+
+
+def remove_funnel():
+    url = read_url(FUNNEL_OWNER)
+    if not url:
+        return
+    exe = tailscale_cli()
+    if not exe:
+        raise ValueError("Funnel cleanup is pending. Reinstall or reconnect Tailscale and run Stop again.")
+    try:
+        # While Tailscale is down it can return an empty config for the active profile.
+        info = tailscale_status(exe)
+        if info["state"] != "Running" or info.get("url") != url:
+            raise ValueError("Funnel cleanup is pending. Connect Tailscale on the original hostname and run Stop again.")
+        config = serve_config(exe)
+        if funnel_target(config, url) == FUNNEL_ORIGIN:
+            run_tailscale(exe, "funnel", "--bg", "--https=443", FUNNEL_ORIGIN, "off")
+            if funnel_target(serve_config(exe), url) == FUNNEL_ORIGIN:
+                raise ValueError("Funnel cleanup is pending. Run Stop again.")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("Funnel cleanup is pending. " + funnel_failure(error) + " Run Stop again.") from None
+    FUNNEL_OWNER.unlink(missing_ok=True)
+
+
+def internet_status():
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            result = session.get("https://www.gstatic.com/generate_204", timeout=3, allow_redirects=False)
+            return "reachable" if result.status_code == 204 else "probe returned an unexpected response"
+    except requests.RequestException:
+        return "HTTPS probe unreachable"
 
 
 class BasicLimits(ctypes.Structure):
@@ -115,12 +210,12 @@ def child_job():
 
 
 @contextmanager
-def claim():
+def claim(name="launcher", *, wait=False):
     RUN.mkdir(parents=True, exist_ok=True)
-    with (RUN / "launcher.lock").open("a+b") as lock:
+    with (RUN / (name + ".lock")).open("a+b") as lock:
         lock.seek(0)
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
         except OSError:
             yield False
             return
@@ -151,15 +246,16 @@ def status():
         return {}
 
 
-def funnel_approval_url():
-    try:
-        output = (RUN / "tunnel.log").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    if "Funnel is not enabled on your tailnet" not in output or "Available on the internet" in output:
-        return None
-    match = re.search(r"https://login\.tailscale\.com/[^\s<>]+", output)
-    return match[0] if match else None
+@contextmanager
+def control():
+    deadline = time.monotonic() + 50
+    while time.monotonic() < deadline:
+        with claim("controls") as available:
+            if available:
+                yield
+                return
+        time.sleep(0.2)
+    raise ValueError("Another Start or Stop operation is still in progress.")
 
 
 def configuration(mode):
@@ -172,6 +268,8 @@ def configuration(mode):
     access = os.getenv("PLANT_DOCTOR_ACCESS_MODE", "anonymous").strip().lower()
     if access not in ("anonymous", "password"):
         raise ValueError("Access mode must be anonymous or password.")
+    if mode in ("quick", "named") and access != "password":
+        raise ValueError("Cloudflare fallback requires password access mode.")
     if access == "anonymous":
         password = ""
     if access == "password" and (len(password) < 24 or not password.isascii()):
@@ -179,10 +277,7 @@ def configuration(mode):
     if mode in ("quick", "named") and not exe.is_file():
         raise ValueError("Cloudflare fallback requires cloudflared.")
     if mode == "funnel":
-        info = tailscale_status()
-        if info["state"] != "Running" or not info.get("magic_dns") or not info.get("url"):
-            raise ValueError("Funnel requires connected Tailscale and a MagicDNS hostname.")
-        return mode, info["url"], config, tailscale_cli(), ("plantdoctor", password) if password else None
+        return mode, read_url(FUNNEL_URL), config, tailscale_cli(), ("plantdoctor", password) if password else None
     if mode == "named" and (
         not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
         or host.endswith((".trycloudflare.com", ".cfargotunnel.com")) or not config.is_file()
@@ -223,17 +318,28 @@ def protected_site(url, auth):
         return False
 
 
-def busy_port():
+def busy_port(port):
     with socket.socket() as sock:
         sock.settimeout(0.5)
-        return sock.connect_ex(("127.0.0.1", 8000)) == 0
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def python_child():
+    # The Windows venv redirector spawns a second process. Launch the actual
+    # interpreter with the same venv so the recorded PID owns the server.
+    env = os.environ.copy()
+    if sys.prefix != sys.base_prefix:
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+    return sys._base_executable, env
 
 
 def launch(command, name, attach, public=False):
-    env = os.environ.copy()
     if name == "tunnel":
-        env = {k: v for k, v in env.items() if not k.startswith(("GEMINI_", "PLANTNET_", "PLANT_DOCTOR_"))}
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith(("GEMINI_", "GOOGLE_API_KEY", "PLANTNET_", "PLANT_DOCTOR_"))}
     else:
+        exe, env = python_child()
+        command = [exe, *command]
         env.setdefault("OMP_NUM_THREADS", "2")
         env.setdefault("MKL_NUM_THREADS", "2")
         env["PLANT_DOCTOR_PUBLIC_LAUNCH"] = "1" if public else "0"
@@ -248,106 +354,165 @@ def launch(command, name, attach, public=False):
 
 
 def supervise(mode):
-    with claim() as owned:
-        if not owned:
+    with claim(wait=True) as owned:
+        if not owned or STOP.exists():
             return
-        STOP.unlink(missing_ok=True)
+        url = ""
         try:
             mode, url, config, exe, auth = configuration(mode)
-            if busy_port():
-                raise ValueError("Port 8000 is occupied. The existing process was left alone.")
-            with child_job() as attach:
-                origin = tunnel = None
-                origin_retry = tunnel_retry = 0
-                origin_delay = tunnel_delay = 2
-                healthy_at = 0
-                public_checked = 0
-                public_ready = False
-                while not STOP.exists():
-                    now = time.monotonic()
-                    if origin and origin.poll() is not None:
-                        if tunnel and tunnel.poll() is None:
-                            tunnel.terminate()
-                            tunnel.wait(timeout=5)
-                        origin, origin_retry = None, now + origin_delay
-                        origin_delay = min(origin_delay * 2, 60)
-                    if origin is None and now >= origin_retry:
-                        if busy_port():
-                            raise ValueError("Another process occupies port 8000.")
-                        origin = launch([sys.executable, "-m", "uvicorn", "src.api.main:app", "--host",
-                                         "127.0.0.1", "--port", "8000", "--no-access-log", "--no-proxy-headers"],
-                                        "origin", attach, public=mode != "local")
-                        healthy_at = now
-                    ready = bool(origin and health(ORIGIN, auth))
-                    if ready:
-                        healthy_at = now
-                    elif origin and origin.poll() is None and now - healthy_at > 120:
-                        raise ValueError("FastAPI failed its health check. See origin.log.")
-                    if tunnel and tunnel.poll() is not None:
-                        tunnel, tunnel_retry = None, now + tunnel_delay
-                        tunnel_delay = min(tunnel_delay * 2, 60)
-                        public_checked = 0
-                        public_ready = False
-                        if mode == "quick":
-                            url = ""
-                    if ready and tunnel is None and mode != "local" and now >= tunnel_retry:
-                        if not health(ORIGIN, auth, public=True) or not protected_site(ORIGIN, auth):
-                            raise ValueError("Public startup blocked: origin access protection check failed.")
-                        if mode == "funnel":
-                            if not funnel_port_available(exe):
-                                raise ValueError("Tailscale port 443 is already configured. Existing services were left alone.")
-                            command = [str(exe), "funnel", "--https=443", ORIGIN]
-                        else:
-                            command = [str(exe), "tunnel", "--no-autoupdate"]
-                            command += ["--config", str(config), "run"] if mode == "named" else ["--url", ORIGIN]
-                        tunnel = launch(command, "tunnel", attach)
-                    if tunnel and mode == "quick" and not url:
-                        output = (RUN / "tunnel.log").read_text(encoding="utf-8", errors="replace")
-                        match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", output)
-                        if match:
-                            url = match[0]
-                    if ready and tunnel and url and now >= public_checked:
-                        public_ready = health(url, auth, public=True) and (
-                            public_ready or protected_site(url, auth)
-                        )
-                        public_checked = now + (20 if public_ready else 4)
-                    verified = bool(ready and tunnel and tunnel.poll() is None and public_ready)
-                    save(managed=True, mode=mode, local_healthy=ready, public_verified=verified,
-                         tunnel_running=bool(tunnel and tunnel.poll() is None), url=url or ORIGIN,
-                         origin_pid=origin.pid if origin else None, tunnel_pid=tunnel.pid if tunnel else None)
-                    for _ in range(8):
+            supervise_children(mode, url, config, exe, auth)
+            save(managed=False, stopped=True, mode=mode, url=read_url(FUNNEL_URL) if mode == "funnel" else url)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            save(managed=False, mode=mode, url=url, error=str(error))
+            return 1
+
+
+def supervise_children(mode, url, config, exe, auth):
+    local_url = FUNNEL_ORIGIN if mode == "funnel" else ORIGIN
+    port = int(local_url.rsplit(":", 1)[1])
+    with child_job() as attach:
+        origin = tunnel = None
+        origin_retry = tunnel_retry = public_check = 0
+        origin_delay = tunnel_delay = 2
+        healthy_at = 0
+        public_ready = origin_checked = False
+        funnel = "waiting for backend" if mode == "funnel" else ""
+        origin_error = tunnel_error = ""
+        previous = None
+
+        while not STOP.exists():
+            now = time.monotonic()
+            ready = bool(origin and origin.poll() is None and health(local_url, auth))
+            if ready:
+                healthy_at, origin_delay, origin_error = now, 2, ""
+            elif origin and (origin.poll() is not None or now - healthy_at > 120):
+                origin_error = ("FastAPI exited." if origin.poll() is not None else "FastAPI health check timed out.")
+                if origin.poll() is None:
+                    origin.terminate()
+                origin.wait(timeout=5)
+                origin, origin_checked = None, False
+                origin_retry = now + origin_delay
+                origin_delay = min(origin_delay * 2, 60)
+                if tunnel and tunnel.poll() is None:
+                    tunnel.terminate()
+                    tunnel.wait(timeout=5)
+
+            if origin is None and now >= origin_retry and not STOP.exists():
+                if busy_port(port):
+                    origin_error = f"Origin port {port} is occupied. Existing process was left alone."
+                    origin_retry = now + origin_delay
+                    origin_delay = min(origin_delay * 2, 60)
+                else:
+                    origin = launch(["-m", "uvicorn", "src.api.main:app", "--host",
+                                     "127.0.0.1", "--port", str(port), "--no-access-log", "--no-proxy-headers"],
+                                    "origin", attach, public=mode != "local")
+                    healthy_at = now
+                    origin_error = "Waiting for FastAPI health."
+
+            if tunnel and tunnel.poll() is not None:
+                tunnel, tunnel_retry = None, now + tunnel_delay
+                tunnel_delay = min(tunnel_delay * 2, 60)
+                if mode == "quick":
+                    url = ""
+
+            if ready and mode != "local" and now >= tunnel_retry and not STOP.exists():
+                try:
+                    if not origin_checked:
+                        if not health(local_url, auth, public=True) or not protected_site(local_url, auth):
+                            raise ValueError("Origin access protection check failed.")
+                        origin_checked = True
+                    if STOP.exists():
+                        break
+                    if mode == "funnel":
+                        exe = exe or tailscale_cli()
+                        info = tailscale_status(exe)
+                        if info["state"] != "Running" or not info.get("magic_dns") or not info.get("url"):
+                            raise ValueError(f"Tailscale or MagicDNS is unavailable ({info['state']}).")
+                        if url and url != info["url"]:
+                            raise ValueError("Tailscale's hostname differs from the saved permanent URL.")
+                        if not url:
+                            url = info["url"]
+                            save_url(FUNNEL_URL, url)
                         if STOP.exists():
                             break
-                        time.sleep(0.25)
-            save(managed=False, stopped=True)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            save(managed=False, error=str(error))
-            return 1
-        finally:
-            STOP.unlink(missing_ok=True)
+                        ensure_funnel(exe, url)
+                        funnel = "configured"
+                    elif tunnel is None:
+                        command = [str(exe), "tunnel", "--no-autoupdate"]
+                        command += ["--config", str(config), "run"] if mode == "named" else ["--url", ORIGIN]
+                        tunnel = launch(command, "tunnel", attach)
+                    tunnel_retry, tunnel_delay, tunnel_error = now + 10, 2, ""
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    tunnel_error = str(error) if isinstance(error, ValueError) else funnel_failure(error)
+                    if mode == "funnel":
+                        funnel = "waiting to retry"
+                    tunnel_retry = time.monotonic() + tunnel_delay
+                    tunnel_delay = min(tunnel_delay * 2, 60)
+
+            if tunnel and mode == "quick" and not url:
+                output = (RUN / "tunnel.log").read_text(encoding="utf-8", errors="replace")
+                match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", output)
+                if match:
+                    url = match[0]
+
+            route_ready = (origin_checked and (funnel == "configured" or bool(tunnel and tunnel.poll() is None)))
+            if not ready or not route_ready:
+                public_ready, public_check = False, 0
+            elif url and now >= public_check and not STOP.exists():
+                public_ready = health(url, auth, public=True) and (public_ready or protected_site(url, auth))
+                if public_ready:
+                    tunnel_delay = 2
+                public_check = time.monotonic() + (20 if public_ready else 5)
+
+            current = dict(managed=True, mode=mode, supervisor_pid=os.getpid(), local_url=local_url,
+                           local_healthy=ready, origin_pid=origin.pid if origin else None,
+                           url=url or (local_url if mode == "local" else ""), funnel=funnel,
+                           public_verified=public_ready, origin_error=origin_error, tunnel_error=tunnel_error)
+            if current != previous:
+                save(**current)
+                previous = current
+            for _ in range(12):
+                if STOP.exists():
+                    break
+                time.sleep(0.25)
 
 
 def start(mode, browser):
-    mode, _, _, _, auth = configuration(mode)
+    mode, _, _, _, _ = configuration(mode)
+    print(f"Internet: {internet_status()}", flush=True)
     for module in ("uvicorn", "fastapi", "torch", "google.genai", "PIL", "multipart"):
         if importlib.util.find_spec(module) is None:
             raise ValueError(f"Missing package {module}. Install requirements.txt in the existing .venv.")
     if not (ROOT / "models/leaf_disease/best.pt").is_file():
         raise ValueError("The trained checkpoint is missing.")
-    with claim() as available:
-        if available and time.time() - status().get("starting", 0) > 10:
-            if busy_port():
-                if mode == "local" and health(ORIGIN, auth):
-                    print(f"AI Plant Doctor is already running outside the launcher at {ORIGIN}.")
-                    if browser:
-                        webbrowser.open(ORIGIN)
-                    return 0
-                raise ValueError("Port 8000 is occupied by an unmanaged process.")
-            save(managed=True, mode=mode, starting=time.time())
+    with control():
+        process = None
+        with claim() as available:
+            if available:
+                # Finish any interrupted Stop before starting in another mode.
+                if STOP.exists() or mode != "funnel":
+                    remove_funnel()
+                STOP.unlink(missing_ok=True)
+                save(managed=False, mode=mode, starting=True)
+        if available:
+            exe, env = python_child()
             with (RUN / "supervisor.log").open("ab") as log:
-                subprocess.Popen([sys.executable, __file__, "supervise", "--mode", mode],
-                                 cwd=ROOT, creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                process = subprocess.Popen([exe, __file__, "supervise", "--mode", mode], env=env,
+                                           cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                           creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+        # Keep Start and Stop serialized until the child owns its lock or has exited.
+        if process:
+            deadline = time.monotonic() + 8
+            while process.poll() is None:
+                with claim() as available:
+                    if not available:
+                        break
+                if time.monotonic() >= deadline:
+                    process.terminate()
+                    process.wait(timeout=5)
+                    raise ValueError("The recovery monitor did not initialize. See supervisor.log.")
+                time.sleep(0.1)
+
     deadline = time.monotonic() + 135
     while time.monotonic() < deadline:
         current = status()
@@ -355,29 +520,65 @@ def start(mode, browser):
             raise ValueError("A different launch mode is running. Stop it before switching modes.")
         if current.get("error"):
             raise ValueError(current["error"])
-        if current.get("public_verified") or (current.get("mode") == "local" and current.get("local_healthy")):
-            label = "Temporary Quick Tunnel" if current["mode"] == "quick" else "AI Plant Doctor"
-            print(f'{label} is ready. Open {current["url"]} on your phone or laptop.')
+        if STOP.exists():
+            raise ValueError("Startup ended. Check Status for details.")
+        if process and process.poll() is not None:
+            raise ValueError(f"Recovery monitor exited (code {process.returncode}). See supervisor.log.")
+        if current.get("public_verified") or (mode == "local" and current.get("local_healthy")):
+            print(f'AI Plant Doctor is ready at {current["url"]}. Recovery monitoring is active.')
             if browser:
                 webbrowser.open(current["url"])
             return 0
-        if mode == "funnel" and current.get("tunnel_running"):
-            approval = funnel_approval_url()
-            if approval:
-                print("Approve Funnel in the Tailscale browser page, then run Start again.")
-                print(approval)
-                if browser:
-                    webbrowser.open(approval)
-                return 1
         time.sleep(1)
-    current = status()
-    if current.get("local_healthy"):
-        print(f"Origin healthy at {ORIGIN}. Public HTTPS is still unverified. See launcher logs in {RUN}.")
-        if browser:
-            webbrowser.open(ORIGIN)
-    else:
-        print(f"Origin is not ready. See launcher logs in {RUN}.")
+    display_status()
     return 1
+
+
+def display_status():
+    internet = internet_status()
+    with claim() as available:
+        current = status()
+    exe = tailscale_cli()
+    tailscale = tailscale_status(exe)
+    local_url = current.get("local_url") or (FUNNEL_ORIGIN if current.get("mode") == "funnel" else ORIGIN)
+    url = current.get("url") or read_url(FUNNEL_URL) or tailscale.get("url")
+    _, _, _, _, auth = configuration("local")
+    local_ready = not available and health(local_url, auth)
+    funnel = "unavailable"
+    if exe and tailscale["state"] == "Running":
+        try:
+            funnel = funnel_status(serve_config(exe), read_url(FUNNEL_URL) or tailscale.get("url", ""))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    public = url and url.startswith("https://") and health(url, auth, public=True)
+    print(f"Internet: {internet}")
+    print(f"FastAPI: {'healthy' if local_ready else 'managed process stopped' if available else 'unhealthy'}")
+    print(f"Tailscale: {tailscale['state']}")
+    print(f"Funnel: {funnel}")
+    print(f"Public HTTPS: {'verified' if public else 'unavailable or unverified'}")
+    print(f"Recovery monitoring: {'stopped' if available else 'stopping' if STOP.exists() else 'active'}")
+    print(f"Permanent URL: {read_url(FUNNEL_URL) or tailscale.get('url') or 'unavailable'}")
+    if STOP.exists() and FUNNEL_OWNER.exists():
+        print("Funnel cleanup is pending. Connect Tailscale and run Stop again.")
+    for key in ("error", "origin_error", "tunnel_error"):
+        if current.get(key):
+            print(current[key])
+    print(f"Logs: {RUN}")
+
+
+def stop():
+    with control():
+        STOP.touch()
+        deadline = time.monotonic() + 45
+        while True:
+            with claim() as available:
+                if available:
+                    remove_funnel()
+                    print("Managed services and recovery monitoring stopped.")
+                    return 0
+            if time.monotonic() >= deadline:
+                raise ValueError("Shutdown is still pending. Check Status, then run Stop again.")
+            time.sleep(0.25)
 
 
 def main():
@@ -389,36 +590,14 @@ def main():
     group.add_argument("--no-browser", dest="open_browser", action="store_false")
     parser.set_defaults(open_browser=False)
     args = parser.parse_args()
-    if args.action == "supervise":
-        return supervise(args.mode)
-    elif args.action == "start":
+    if args.action == "start":
         return start(args.mode, args.open_browser)
-    elif args.action == "status":
-        print(f"Logs: {RUN}")
-        print("Tailscale:", json.dumps(tailscale_status()))
-        if exe := tailscale_cli():
-            print("Funnel:", flush=True)
-            subprocess.run([exe, "funnel", "status"], timeout=5, check=False)
-        with claim() as available:
-            current = status()
-            if (not available and current.get("mode") == "funnel" and current.get("tunnel_running")
-                    and not current.get("public_verified") and funnel_approval_url()):
-                current["funnel_approval_pending"] = True
-            print(json.dumps({"managed": False, "last_status": current} if available else current, indent=2))
-    else:
-        with claim() as available:
-            if available:
-                print("No managed process is running.")
-                return 0
-            STOP.touch()
-        for _ in range(70):
-            time.sleep(0.5)
-            with claim() as available:
-                if available:
-                    print("Managed services stopped.")
-                    return 0
-        raise ValueError("Shutdown is still pending. Inspect launcher status and logs.")
-    return 0
+    if args.action == "stop":
+        return stop()
+    if args.action == "status":
+        display_status()
+        return 0
+    return supervise(args.mode)
 
 
 if __name__ == "__main__":

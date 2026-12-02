@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
 
+from anyio import fail_after
 from starlette.responses import JSONResponse
 
 from src.ai.preprocessing.image_validator import MAX_IMAGE_SIZE_BYTES
@@ -38,6 +39,7 @@ class RequestGuard:
             db.execute("CREATE TABLE IF NOT EXISTS usage(day TEXT, visitor TEXT, n INTEGER, PRIMARY KEY(day,visitor))")
         self.credential = hashlib.sha256(f"plantdoctor:{password}".encode()).digest() if password else None
         self.slots = asyncio.Semaphore(2)
+        self.waiting = False
         self.limits = {"/predict": MAX_IMAGE_SIZE_BYTES + 65536, "/chat": 65536}
         self.expensive = {*self.limits, "/weather"}
 
@@ -53,6 +55,22 @@ class RequestGuard:
             db.executemany("INSERT INTO usage VALUES (?,?,1) ON CONFLICT(day,visitor) DO UPDATE SET n=n+1",
                            [(day, "global"), (day, visitor)])
             return True
+
+    async def acquire_slot(self):
+        if not self.slots.locked():
+            await self.slots.acquire()
+            return True
+        if self.waiting:
+            return False
+        self.waiting = True
+        try:
+            with fail_after(15):
+                await self.slots.acquire()
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            self.waiting = False
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -99,7 +117,7 @@ class RequestGuard:
             if int(size) > self.limits[path]:
                 response = JSONResponse({"detail": "Request exceeds the upload size limit."}, 413)
                 return await response(scope, receive, send)
-        if self.slots.locked():
+        if not await self.acquire_slot():
             response = JSONResponse({"detail": "The laptop is busy. Please retry shortly."}, 503,
                                     headers={"Retry-After": "5"})
             return await response(scope, receive, send)
@@ -109,7 +127,7 @@ class RequestGuard:
                 message.setdefault("headers", []).append((b"cache-control", b"no-store"))
             await send(message)
 
-        async with self.slots:
+        try:
             try:
                 allowed = self.reserve(visitor)
             except sqlite3.Error:
@@ -117,3 +135,5 @@ class RequestGuard:
             if not allowed:
                 return await JSONResponse({"detail": "The daily usage limit has been reached. Please try again after midnight UTC."}, 429)(scope, receive, send)
             await self.app(scope, receive, no_store)
+        finally:
+            self.slots.release()
