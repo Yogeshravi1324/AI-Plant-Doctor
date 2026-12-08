@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+import json
 import logging
 import os
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -141,54 +144,99 @@ async def predict_disease(
     predict_limiter.check(request)
 
     image_bytes = await file.read(MAX_IMAGE_SIZE_BYTES + 1)
+    args = (file.filename, image_bytes, latitude, longitude, growing_environment, root_zone)
+    if request.headers.get("accept") == "application/x-ndjson":
+        return StreamingResponse(stream_analysis(args), media_type="application/x-ndjson",
+                                 headers={"X-Accel-Buffering": "no"})
+    return await analyze_image(*args)
+
+
+async def stream_analysis(args):
+    events = asyncio.Queue()
+
+    async def run():
+        try:
+            result = await analyze_image(*args, progress=lambda stage: events.put_nowait({"stage": stage}))
+            events.put_nowait({"result": result.model_dump(mode="json")})
+        except HTTPException as error:
+            events.put_nowait({"error": error.detail})
+        except Exception:
+            logger.exception("Streaming analysis failed.")
+            events.put_nowait({"error": "Analysis failed. Please try again."})
+
+    worker = asyncio.create_task(run())
     try:
-        validated = validate_and_load_image(file.filename, image_bytes)
+        while True:
+            event = await events.get()
+            yield json.dumps(event) + "\n"
+            if "stage" not in event:
+                break
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def analyze_image(
+    filename: str | None,
+    image_bytes: bytes,
+    latitude: float | None,
+    longitude: float | None,
+    growing_environment: GrowingEnvironment,
+    root_zone: Literal["unknown", "dry", "wet"],
+    progress: Callable[[str], None] = lambda _: None,
+) -> AnalyzeResponse:
+    progress("Validating image…")
+    try:
+        validated = await run_in_threadpool(validate_and_load_image, filename, image_bytes)
     except ImageValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-    image = validated.image
+    # Weather needs only the validated submission and the optional coordinates.
+    async with asyncio.TaskGroup() as tasks:
+        weather_task = tasks.create_task(run_in_threadpool(
+            weather_service.fetch_weather, latitude, longitude, growing_environment,
+        ))
+        # Stage B: Gemini Vision plant identification & visual health assessment.
+        image = validated.image
+        progress("Identifying plant and analyzing visible health…")
+        vision_result = None
+        gemini_status = "unavailable"
+        if gemini_vision is not None:
+            try:
+                vision_result = await run_in_threadpool(gemini_vision.analyze, image)
+                gemini_status = "available"
+            except Exception as error:
+                logger.warning("Gemini vision analysis failed (%s).", type(error).__name__)
 
-    # Stage B: Gemini Vision plant identification & visual health assessment.
-    vision_result = None
-    gemini_status = "unavailable"
-    if gemini_vision is not None:
-        try:
-            vision_result = await run_in_threadpool(gemini_vision.analyze, image)
-            gemini_status = "available"
-        except Exception as error:
-            logger.warning("Gemini vision analysis failed (%s).", type(error).__name__)
+        plantnet = PlantNetEvidence()
+        if validated.quality.quality_status != "poor" and (
+            vision_result is None or (vision_result.is_plant_image and vision_result.image_quality != "poor")
+        ):
+            progress("Cross-checking plant identification…")
+            plantnet = await run_in_threadpool(plantnet_service.identify, [image])
+        identity = reconcile(vision_result, plantnet)
 
-    plantnet = PlantNetEvidence()
-    if validated.quality.quality_status != "poor" and (
-        vision_result is None or (vision_result.is_plant_image and vision_result.image_quality != "poor")
-    ):
-        plantnet = await run_in_threadpool(plantnet_service.identify, [image])
-    identity = reconcile(vision_result, plantnet)
+        routing_vision = vision_result
+        if vision_result and (identity.comparison == "disagreement" or validated.quality.quality_status == "poor"):
+            routing_vision = vision_result.model_copy(update={"identification_certainty": "uncertain"})
+        mobilenet_raw = None
+        if should_run_classifier(routing_vision):
+            progress("Screening the leaf for disease…")
+            try:
+                mobilenet_raw = await run_in_threadpool(predictor.predict, image)
+            except Exception:
+                logger.exception("MobileNet prediction failed.")
 
-    routing_vision = vision_result
-    if vision_result and (identity.comparison == "disagreement" or validated.quality.quality_status == "poor"):
-        routing_vision = vision_result.model_copy(update={"identification_certainty": "uncertain"})
-    mobilenet_raw = None
-    if should_run_classifier(routing_vision):
-        try:
-            mobilenet_raw = await run_in_threadpool(predictor.predict, image)
-        except Exception:
-            logger.exception("MobileNet prediction failed.")
+        routing = route_analysis(routing_vision, mobilenet_raw)
+        if identity.comparison == "disagreement":
+            routing.decision.conflict_detected = True
+            routing.decision.summary = "Gemini and Pl@ntNet disagree on the species."
+            routing.decision.explanation = "Upload a clearer photo of the leaves, flowers or fruit to help confirm identification."
 
-    routing = route_analysis(routing_vision, mobilenet_raw)
-    if identity.comparison == "disagreement":
-        routing.decision.conflict_detected = True
-        routing.decision.summary = "Gemini and Pl@ntNet disagree on the species."
-        routing.decision.explanation = "Upload a clearer photo of the leaves, flowers or fruit to help confirm identification."
+        progress("Evaluating environmental conditions…")
+        weather = await weather_task
 
-    # Stage E: Optional Open-Meteo weather lookup (never blocks plant analysis).
-    weather = await run_in_threadpool(
-        weather_service.fetch_weather,
-        latitude,
-        longitude,
-        growing_environment,
-    )
-
+    progress("Preparing health report…")
     # Stage F: Plant-care profile & 20-section unified health report.
     reliable_identity = (
         vision_result is not None and vision_result.is_plant_image

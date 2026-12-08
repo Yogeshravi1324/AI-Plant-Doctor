@@ -41,7 +41,7 @@ class RequestGuard:
         self.slots = asyncio.Semaphore(2)
         self.waiting = False
         self.limits = {"/predict": MAX_IMAGE_SIZE_BYTES + 65536, "/chat": 65536}
-        self.expensive = {*self.limits, "/weather"}
+        self.expensive = {"/predict": "POST", "/chat": "POST", "/weather": "GET"}
 
     def reserve(self, visitor):
         day = datetime.now(timezone.utc).date().isoformat()
@@ -88,7 +88,8 @@ class RequestGuard:
                                         headers={"WWW-Authenticate": 'Basic realm="AI Plant Doctor", charset="UTF-8"',
                                                  "Cache-Control": "no-store"})
                 return await response(scope, receive, send)
-        if path in self.expensive and headers.get(b"sec-fetch-site") == b"cross-site":
+        is_expensive = self.expensive.get(path) == scope["method"]
+        if is_expensive and headers.get(b"sec-fetch-site") == b"cross-site":
             response = JSONResponse({"detail": "Cross-site requests are blocked."}, 403)
             return await response(scope, receive, send)
         cookie = SimpleCookie()
@@ -98,7 +99,7 @@ class RequestGuard:
             cookie.clear()
         token = cookie.get("plant_visitor")
         visitor = token.value if token and re.fullmatch("[a-f0-9]{32}", token.value) else None
-        if visitor is None and (path == "/" or path in self.expensive):
+        if visitor is None and (path == "/" or is_expensive):
             visitor = secrets.token_hex(16)
             original_send = send
             secure = "; Secure" if os.getenv("PLANT_DOCTOR_PUBLIC_LAUNCH") == "1" else ""
@@ -107,9 +108,9 @@ class RequestGuard:
                     value = f"plant_visitor={visitor}; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax{secure}"
                     message.setdefault("headers", []).append((b"set-cookie", value.encode()))
                 await original_send(message)
-        if path not in self.expensive:
+        if not is_expensive:
             return await self.app(scope, receive, send)
-        if scope["method"] == "POST" and path in self.limits:
+        if path in self.limits:
             size = headers.get(b"content-length", b"")
             if not size.isdigit() or len(size) > 10:
                 response = JSONResponse({"detail": "A valid Content-Length is required."}, 411)

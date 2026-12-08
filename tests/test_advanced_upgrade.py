@@ -284,3 +284,20 @@ def test_conflicting_specialized_evidence_blocks_crop_prediction():
     assert data["hybrid_decision"]["conflict_detected"] is True
     assert data["predicted_class"] is None
     classify.assert_not_called()
+
+
+def test_wrong_method_does_not_consume_analysis_quota(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("PLANT_DOCTOR_ACCESS_MODE", "anonymous")
+    monkeypatch.setenv("PLANT_DOCTOR_DAILY_GLOBAL_LIMIT", "1")
+    app = FastAPI()
+    app.add_middleware(RequestGuard)
+
+    @app.post("/predict")
+    def predict():
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        assert client.get("/predict").status_code == 405
+        assert client.post("/predict", json={}).status_code == 200
+        assert client.post("/predict", json={}).status_code == 429

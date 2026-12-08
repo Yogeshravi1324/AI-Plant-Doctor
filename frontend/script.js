@@ -34,6 +34,7 @@ const el = {
   stopBtn: $("stopCameraBtn"),
   envSelect: $("environmentSelect"),
   gpsBtn: $("gpsBtn"),
+  weatherLocate: $("weatherLocate"),
   gpsStatus: $("gpsStatus"),
   reportSection: $("reportSection"),
   rejectionBanner: $("rejectionBanner"),
@@ -73,6 +74,8 @@ const state = {
   filename: "leaf.jpg",
   previewUrl: null,
   busy: false,
+  weatherPending: false,
+  chatRequest: null,
   coords: null, // Transient only; never stored in localStorage/cookies.
   latestReportContext: null,
   chatHistory: [],
@@ -116,6 +119,8 @@ function setBusy(busy, stepText = "Analyzing plant…") {
   [el.analyzeBtn, el.retakeBtn, el.captureBtn, el.startBtn, el.gpsBtn].forEach((b) => {
     b.disabled = busy;
   });
+  el.gpsBtn.disabled = busy || state.weatherPending;
+  el.weatherLocate.disabled = busy || state.weatherPending;
   el.analyzeBtn.textContent = busy ? "Analyzing…" : "Analyze plant";
 }
 
@@ -192,8 +197,18 @@ function stopCamera() {
   el.video.srcObject = null;
 }
 
+function resetPlantContext() {
+  state.latestReportContext = null;
+  state.chatHistory = [];
+  state.chatRequest?.abort();
+  const greeting = el.chatMessages.firstElementChild;
+  if (greeting) el.chatMessages.replaceChildren(greeting);
+  el.chatError.hidden = true;
+}
+
 function setSelectedBlob(blob, filename = "leaf.jpg") {
   if (state.busy) return;
+  resetPlantContext();
   el.reportSection.hidden = true;
   state.blob = blob;
   state.filename = filename;
@@ -247,6 +262,7 @@ function handleFileSelection(file) {
 }
 
 function clearPhoto() {
+  resetPlantContext();
   state.blob = null;
   if (state.previewUrl) {
     URL.revokeObjectURL(state.previewUrl);
@@ -260,12 +276,19 @@ function clearPhoto() {
 
 // ---------- GPS & Weather ----------
 
+function setWeatherPending(pending) {
+  state.weatherPending = pending;
+  el.gpsBtn.disabled = pending || state.busy;
+  el.weatherLocate.disabled = pending || state.busy;
+}
+
 async function requestGpsWeather() {
+  if (state.weatherPending || state.busy) return;
   if (!navigator.geolocation) {
     el.gpsStatus.textContent = "GPS is not supported by this browser. Analysis will continue without weather.";
     return;
   }
-  el.gpsBtn.disabled = true;
+  setWeatherPending(true);
   el.gpsStatus.textContent = "Requesting GPS permission…";
 
   navigator.geolocation.getCurrentPosition(
@@ -300,13 +323,13 @@ async function requestGpsWeather() {
         renderWeatherCard({status:"unavailable", reason:"Weather lookup failed."}, {});
         el.gpsStatus.textContent = "Weather lookup failed; plant analysis will still work.";
       } finally {
-        el.gpsBtn.disabled = false;
+        setWeatherPending(false);
       }
     },
     (err) => {
       state.coords = null;
       renderWeatherCard({status:"skipped", reason:"GPS was not shared."}, {});
-      el.gpsBtn.disabled = false;
+      setWeatherPending(false);
       el.gpsStatus.textContent =
         err.code === 1
           ? "Location permission denied. Visual plant analysis will continue without weather."
@@ -330,11 +353,41 @@ async function checkHealth() {
   }
 }
 
+async function readAnalysis(res) {
+  if (res.ok && res.body && res.headers.get("content-type")?.includes("application/x-ndjson")) {
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = "";
+    try {
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) throw new Error("Analysis connection ended. Please try again.");
+        pending += value;
+        const lines = pending.split("\n");
+        pending = lines.pop();
+        for (const line of lines) {
+          if (!line) continue;
+          const event = JSON.parse(line);
+          if (event.stage) el.loadingStep.textContent = event.stage;
+          if (event.error) throw new Error(event.error);
+          if (event.result) return event.result;
+        }
+      }
+    } finally {
+      await reader.cancel();
+    }
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data) {
+    throw new Error(typeof data?.detail === "string" ? data.detail : "Analysis failed. Please try again.");
+  }
+  return data;
+}
+
 async function analyzePlant() {
   if (!state.blob || state.busy) return;
   clearMessage();
   el.reportSection.hidden = true;
-  setBusy(true, "Preparing photograph…");
+  setBusy(true, "Uploading image…");
 
   try {
     const formData = new FormData();
@@ -346,19 +399,12 @@ async function analyzePlant() {
       formData.append("longitude", String(state.coords.longitude));
     }
 
-    el.loadingStep.textContent = "Analyzing your photograph and growing conditions…";
-    const res = await fetch(PREDICT_URL, { method: "POST", body: formData });
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      // Non-JSON error response
-    }
-
-    if (!res.ok) {
-      const detail = data && typeof data.detail === "string" ? data.detail : "";
-      throw new Error(detail || `Analysis failed (${res.status}). Please try again.`);
-    }
+    const res = await fetch(PREDICT_URL, {
+      method: "POST",
+      headers: {Accept: "application/x-ndjson"},
+      body: formData,
+    });
+    const data = await readAnalysis(res);
 
     state.latestReportContext = {
       hybrid_decision: data.hybrid_decision,
@@ -366,7 +412,9 @@ async function analyzePlant() {
     };
     el.loadingStep.textContent = "Preparing your report…";
     $("reportPhoto").src = state.previewUrl;
+    const renderStarted = performance.now();
     renderAnalysisReport(data);
+    performance.measure("plant-report-render", {start: renderStarted});
   } catch (err) {
     showMessage(err.message || "Could not analyze image. Please retry.");
   } finally {
@@ -649,6 +697,8 @@ async function sendChatMessage(text) {
 
   el.chatError.hidden = true;
   state.chatBusy = true;
+  const controller = new AbortController();
+  state.chatRequest = controller;
   el.chatSendBtn.disabled = true;
   el.chatSendBtn.textContent = "Sending…";
 
@@ -658,6 +708,7 @@ async function sendChatMessage(text) {
   try {
     const res = await fetch(CHAT_URL, {
       method: "POST",
+      signal: controller.signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         message: clean,
@@ -678,16 +729,19 @@ async function sendChatMessage(text) {
       throw new Error(detail || "Plant-care chat could not respond right now.");
     }
 
+    if (controller.signal.aborted) return;
     appendChatMessage("model", data.reply);
     state.chatHistory.push({ role: "user", content: clean });
     state.chatHistory.push({ role: "model", content: Array.from(data.reply).slice(0, 2000).join("") });
     state.chatHistory = state.chatHistory.slice(-10);
   } catch (err) {
+    if (controller.signal.aborted) return;
     el.chatError.textContent = err.message || "Chat error. Please try again.";
     el.chatError.hidden = false;
     el.chatInput.value = clean;
     el.chatInput.focus();
   } finally {
+    state.chatRequest = null;
     state.chatBusy = false;
     el.chatSendBtn.disabled = false;
     el.chatSendBtn.textContent = "Send";
@@ -833,7 +887,7 @@ function renderConditions(assessment) {
 }
 
 $("uploadPicker").addEventListener("click", () => el.fileInput.click());
-$("weatherLocate").addEventListener("click", requestGpsWeather);
+el.weatherLocate.addEventListener("click", requestGpsWeather);
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   $("themeToggle").setAttribute("aria-label", "Switch to " + (theme === "dark" ? "light" : "dark") + " theme");

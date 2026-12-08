@@ -521,3 +521,36 @@ def test_gemini_string_false_is_not_treated_as_plant():
     )
     assert assessment.is_plant_image is False
     assert assessment.is_leaf is False
+
+
+def test_weather_overlaps_vision_and_stream_matches_json(client, monkeypatch):
+    import json
+    from threading import Event
+    from types import SimpleNamespace
+
+    weather_started = Event()
+
+    def vision(_image):
+        assert weather_started.wait(2), "Weather lookup did not overlap vision"
+        return None
+
+    def weather(*_args):
+        weather_started.set()
+        return WeatherData(status="skipped")
+
+    analyze = MagicMock(side_effect=vision)
+    monkeypatch.setattr(api_main, "gemini_vision", SimpleNamespace(analyze=analyze))
+    monkeypatch.setattr(api_main.weather_service, "fetch_weather", weather)
+    files = {"file": ("tomato.jpg", _make_leaf_image_bytes(), "image/jpeg")}
+    standard = client.post("/predict", files=files)
+    assert standard.status_code == 200
+    assert standard.json()["gemini_status"] == "available"
+    analyze.assert_called_once()
+    weather_started.clear()
+    stream = client.post("/predict", files=files, headers={"Accept": "application/x-ndjson"})
+    assert stream.status_code == 200
+    events = [json.loads(line) for line in stream.iter_lines()]
+    assert events[0]["stage"] == "Validating image…"
+    assert events[-2]["stage"] == "Preparing health report…"
+    assert events[-1]["result"] == standard.json()
+    assert analyze.call_count == 2
